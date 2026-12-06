@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-from course_feed_ranker.core.cohort_ledger_db import CohortInventoryRecord, CohortLedgerDB
+from course_feed_ranker.core.cohort_ledger_db import (
+    CohortInventoryRecord,
+    CohortLedgerDB,
+    LifecycleTransitionError,
+)
 from course_feed_ranker.instructor_fatigue_guard.contracts import (
     CohortAvailabilityAssessment,
     FatigueGuardConfig,
@@ -108,3 +112,85 @@ class InstructorFatigueGuardService:
             now_ts=now_ts,
             expected_version=expected_version,
         )
+
+    def halt_enrollment(
+        self,
+        cohort_id: str,
+        reason: str,
+        requested_by: str,
+        now_ts: int,
+        expected_version: int | None = None,
+    ) -> tuple[CohortInventoryRecord, int]:
+        """Stop enrollment of a hot/popular cohort while freezing its remaining seats."""
+        return self.ledger_db.transition_cohort_status(
+            cohort_id=cohort_id,
+            to_status="ENROLLMENT_HALTED",
+            reason=reason,
+            requested_by=requested_by,
+            now_ts=now_ts,
+            expected_version=expected_version,
+        )
+
+    def conclude_cohort(
+        self,
+        cohort_id: str,
+        reason: str,
+        requested_by: str,
+        now_ts: int,
+        expected_version: int | None = None,
+    ) -> tuple[CohortInventoryRecord, int]:
+        """Seal a cohort as CONCLUDED; later events can never retroactively mutate it."""
+        return self.ledger_db.transition_cohort_status(
+            cohort_id=cohort_id,
+            to_status="CONCLUDED",
+            reason=reason,
+            requested_by=requested_by,
+            now_ts=now_ts,
+            expected_version=expected_version,
+        )
+
+    def register_late_withdrawal(
+        self,
+        cohort_id: str,
+        now_ts: int,
+        requested_by: str = "WITHDRAWAL",
+    ) -> dict[str, Any]:
+        """Record a late drop without ever rewriting a concluded cohort's terminal state.
+
+        Seat reclamation is allowed only while the cohort is still OPEN/FULL; a
+        LifecycleTransitionError is raised for sealed cohorts so the finished state stays
+        immutable for downstream reconciliation and historical receipt reproduction.
+        """
+        record = self.ledger_db.get_cohort(cohort_id)
+        if record is None:
+            raise KeyError(f"Unknown cohort_id: {cohort_id}")
+        status = record.cohort_status.upper()
+        if status in {"CONCLUDED", "CANCELLED"}:
+            raise LifecycleTransitionError(
+                f"Late withdrawal rejected: cohort {cohort_id} is {status} and its "
+                "terminal state must not be retroactively altered"
+            )
+        if status == "ENROLLMENT_HALTED":
+            # Halted cohorts keep frozen seat inventory: the withdrawal is audited, not re-seated.
+            return {
+                "cohort_id": cohort_id,
+                "cohort_status": record.cohort_status,
+                "seat_delta_applied": 0,
+                "reclaimed_seat": False,
+                "note": "enrollment_halted_frozen_inventory_withdrawal_recorded_without_reseat",
+            }
+        updated, ledger_ver = self.ledger_db.update_cohort_seats(
+            cohort_id=cohort_id,
+            delta_seats=1,
+            now_ts=now_ts,
+            expected_version=record.version,
+        )
+        return {
+            "cohort_id": cohort_id,
+            "cohort_status": updated.cohort_status,
+            "seat_delta_applied": 1,
+            "reclaimed_seat": True,
+            "remaining_seats": updated.remaining_seats,
+            "ledger_version": ledger_ver,
+            "requested_by": requested_by,
+        }

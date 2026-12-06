@@ -18,6 +18,9 @@ class CourseRankRequest:
     interaction_logs: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     candidate_cohort_ids: tuple[str, ...] = field(default_factory=tuple)
     positive_cohort_ids: tuple[str, ...] = field(default_factory=tuple)
+    # When set, scoring is replayed against the exact archived calibration batch instead
+    # of the currently active parameters (historical receipt reproduction).
+    calibration_anchor: str | None = None
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "CourseRankRequest":
@@ -35,6 +38,11 @@ class CourseRankRequest:
             ),
             positive_cohort_ids=tuple(
                 str(c) for c in (payload.get("positive_cohort_ids") or [])
+            ),
+            calibration_anchor=(
+                str(payload["calibration_anchor"])
+                if payload.get("calibration_anchor") is not None
+                else None
             ),
         )
 
@@ -54,6 +62,52 @@ class ConservationCheckItem:
             "expected": self.expected,
             "actual": self.actual,
             "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class StaleContextNotice:
+    """Structured notice explaining why a cohort visible in history is no longer reproducible."""
+
+    cohort_id: str
+    notice_code: str
+    detail: str
+    cohort_status_at_evaluation: str
+    cohort_version_at_evaluation: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cohort_id": self.cohort_id,
+            "notice_code": self.notice_code,
+            "detail": self.detail,
+            "cohort_status_at_evaluation": self.cohort_status_at_evaluation,
+            "cohort_version_at_evaluation": self.cohort_version_at_evaluation,
+        }
+
+
+@dataclass(frozen=True)
+class ReproducibilityBasis:
+    """Self-describing traceability block so downstream consumers never infer validity themselves."""
+
+    calibration_anchor: dict[str, Any]
+    policy_version: str
+    policy_fingerprint: str
+    ledger_version_before: int
+    ledger_version_after: int
+    request_ts: int
+    score_reproduction_rule: str
+    stale_notices: tuple[StaleContextNotice, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "calibration_anchor": dict(self.calibration_anchor),
+            "policy_version": self.policy_version,
+            "policy_fingerprint": self.policy_fingerprint,
+            "ledger_version_before": self.ledger_version_before,
+            "ledger_version_after": self.ledger_version_after,
+            "request_ts": self.request_ts,
+            "score_reproduction_rule": self.score_reproduction_rule,
+            "stale_notices": [n.to_dict() for n in self.stale_notices],
         }
 
 
@@ -82,6 +136,7 @@ class CourseRankReceipt:
     ood_abstained_count: int
     exposures_recorded: int
     export_path: str
+    reproducibility_basis: ReproducibilityBasis | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -108,4 +163,7 @@ class CourseRankReceipt:
             "ood_abstained_count": self.ood_abstained_count,
             "exposures_recorded": self.exposures_recorded,
             "export_path": self.export_path,
+            "reproducibility_basis": (
+                self.reproducibility_basis.to_dict() if self.reproducibility_basis else None
+            ),
         }

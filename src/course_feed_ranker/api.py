@@ -13,7 +13,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from course_feed_ranker.cli import bootstrap_service
-from course_feed_ranker.core.cohort_ledger_db import LedgerConflictError
+from course_feed_ranker.core.cohort_ledger_db import (
+    LedgerConflictError,
+    LifecycleTransitionError,
+)
 from course_feed_ranker.course_rank_receipt.contracts import CourseRankRequest
 from course_feed_ranker.course_rank_receipt.service import CourseRankReceiptService
 
@@ -23,8 +26,13 @@ ROUTE_TABLE: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/v1/cohorts", "summary": "List cohort seat inventory and windows"},
     {"method": "GET", "path": "/api/v1/receipts", "summary": "List persisted ranking audit receipts"},
     {"method": "POST", "path": "/api/v1/rank", "summary": "Execute end-to-end course ranking pipeline"},
-    {"method": "POST", "path": "/api/v1/calibrate", "summary": "Fit completion temperature and report ECE"},
+    {"method": "POST", "path": "/api/v1/calibrate", "summary": "Fit completion temperature, archive batch, and hot-reload"},
+    {"method": "GET", "path": "/api/v1/calibrations", "summary": "List append-only calibration archive batches"},
     {"method": "POST", "path": "/api/v1/cohorts/seats", "summary": "Update cohort remaining seats with version check"},
+    {"method": "POST", "path": "/api/v1/cohorts/halt", "summary": "Halt enrollment of a hot cohort while freezing its seats"},
+    {"method": "POST", "path": "/api/v1/cohorts/conclude", "summary": "Seal a cohort as CONCLUDED (immutable to late withdrawal)"},
+    {"method": "POST", "path": "/api/v1/cohorts/withdraw", "summary": "Register late withdrawal without rewriting concluded state"},
+    {"method": "POST", "path": "/api/v1/receipts/replay", "summary": "Replay a historical receipt against its archived calibration anchor"},
 ]
 
 
@@ -52,6 +60,7 @@ class CourseRankerApp:
                 "service": "course_feed_ranker",
                 "policy_version": self.service.policy.get("policy_version"),
                 "active_temperature": round(self.service.calibrator.active_temperature, 6),
+                "active_calibration": self.service.calibrator.active_provenance.to_dict(),
                 "ledger": self.service.ledger_db.health_snapshot(),
             }
 
@@ -73,21 +82,30 @@ class CourseRankerApp:
             items = self.service.list_recent_receipts(limit=limit)
             return HTTPStatus.OK, {"count": len(items), "receipts": items}
 
+        if verb == "GET" and path == "/api/v1/calibrations":
+            limit = int(query.get("limit", ["20"])[0])
+            batches = self.service.calibrator.list_archive(limit=limit)
+            return HTTPStatus.OK, {"count": len(batches), "calibrations": batches}
+
         if verb == "POST" and path == "/api/v1/rank":
             try:
                 req = CourseRankRequest.from_dict(body)
             except (KeyError, TypeError, ValueError) as exc:
                 return HTTPStatus.BAD_REQUEST, {"error": f"invalid_rank_request: {exc}"}
-            receipt = self.service.execute_ranking_request(
-                req, record_exposures=bool(body.get("record_exposures", True))
-            )
+            try:
+                receipt = self.service.execute_ranking_request(
+                    req, record_exposures=bool(body.get("record_exposures", True))
+                )
+            except KeyError as exc:
+                return HTTPStatus.CONFLICT, {"error": f"unknown_calibration_anchor: {exc}"}
             return HTTPStatus.OK, {"receipt": receipt.to_dict()}
 
         if verb == "POST" and path == "/api/v1/calibrate":
             pairs = body.get("calibration_pairs")
             if not isinstance(pairs, list):
                 return HTTPStatus.BAD_REQUEST, {"error": "calibration_pairs list is required"}
-            report = self.service.calibrate_from_pairs(pairs)
+            now_ts = int(body.get("now_ts", 1796376000))
+            report = self.service.calibrate_from_pairs(pairs, now_ts=now_ts)
             return HTTPStatus.OK, {"calibration_report": report}
 
         if verb == "POST" and path == "/api/v1/cohorts/seats":
@@ -105,12 +123,89 @@ class CourseRankerApp:
                 )
             except KeyError as exc:
                 return HTTPStatus.NOT_FOUND, {"error": str(exc)}
-            except (LedgerConflictError, ValueError) as exc:
+            except (LedgerConflictError, ValueError, LifecycleTransitionError) as exc:
                 return HTTPStatus.CONFLICT, {"error": str(exc)}
             return HTTPStatus.OK, {
                 "ledger_version": ledger_ver,
                 "cohort": updated.to_dict(),
             }
+
+        if verb == "POST" and path == "/api/v1/cohorts/halt":
+            cohort_id = body.get("cohort_id")
+            if not cohort_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "cohort_id is required"}
+            try:
+                updated, ledger_ver = self.service.fatigue_guard.halt_enrollment(
+                    cohort_id=str(cohort_id),
+                    reason=str(body.get("reason", "hot_cohort_enrollment_halt")),
+                    requested_by=str(body.get("requested_by", "API")),
+                    now_ts=int(body.get("now_ts", 1796376000)),
+                    expected_version=(
+                        int(body["expected_version"]) if "expected_version" in body else None
+                    ),
+                )
+            except KeyError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+            except (LedgerConflictError, LifecycleTransitionError) as exc:
+                return HTTPStatus.CONFLICT, {"error": str(exc)}
+            return HTTPStatus.OK, {
+                "ledger_version": ledger_ver,
+                "cohort": updated.to_dict(),
+                "status_audit": self.service.ledger_db.list_cohort_status_audit(str(cohort_id)),
+            }
+
+        if verb == "POST" and path == "/api/v1/cohorts/conclude":
+            cohort_id = body.get("cohort_id")
+            if not cohort_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "cohort_id is required"}
+            try:
+                updated, ledger_ver = self.service.fatigue_guard.conclude_cohort(
+                    cohort_id=str(cohort_id),
+                    reason=str(body.get("reason", "cohort_concluded")),
+                    requested_by=str(body.get("requested_by", "API")),
+                    now_ts=int(body.get("now_ts", 1796376000)),
+                    expected_version=(
+                        int(body["expected_version"]) if "expected_version" in body else None
+                    ),
+                )
+            except KeyError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+            except (LedgerConflictError, LifecycleTransitionError) as exc:
+                return HTTPStatus.CONFLICT, {"error": str(exc)}
+            return HTTPStatus.OK, {
+                "ledger_version": ledger_ver,
+                "cohort": updated.to_dict(),
+            }
+
+        if verb == "POST" and path == "/api/v1/cohorts/withdraw":
+            cohort_id = body.get("cohort_id")
+            if not cohort_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "cohort_id is required"}
+            try:
+                outcome = self.service.fatigue_guard.register_late_withdrawal(
+                    cohort_id=str(cohort_id),
+                    now_ts=int(body.get("now_ts", 1796376000)),
+                    requested_by=str(body.get("requested_by", "API")),
+                )
+            except KeyError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+            except LifecycleTransitionError as exc:
+                return HTTPStatus.CONFLICT, {"error": str(exc), "terminal_state_preserved": True}
+            return HTTPStatus.OK, outcome
+
+        if verb == "POST" and path == "/api/v1/receipts/replay":
+            original_id = body.get("original_receipt_id")
+            if not original_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "original_receipt_id is required"}
+            try:
+                replay_req = CourseRankRequest.from_dict(body["request"])
+            except (KeyError, TypeError, ValueError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": f"invalid_replay_request: {exc}"}
+            try:
+                outcome = self.service.reproduce_historical_receipt(str(original_id), replay_req)
+            except KeyError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+            return HTTPStatus.OK, outcome
 
         return HTTPStatus.NOT_FOUND, {"error": f"route_not_found: {verb} {path}"}
 

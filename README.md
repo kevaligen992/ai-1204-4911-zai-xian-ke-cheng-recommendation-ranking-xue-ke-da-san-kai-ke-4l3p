@@ -55,13 +55,27 @@ PYTHONPATH=src python3 -m course_feed_ranker.api
 
 默认监听容器内 `8000` 端口（Compose 映射至宿主机 `18211` 端口）：
 
-- `GET /healthz`：健康检查与数据库 WAL 状态
+- `GET /healthz`：健康检查与数据库 WAL 状态（含活动校准锚点）
 - `GET /routes`：可用路由清单
 - `GET /api/v1/cohorts`：查看班级实时余量与报名窗状态
 - `GET /api/v1/receipts`：查看对账回执列表
-- `POST /api/v1/rank`：提交学员课单执行端到端精排重排
-- `POST /api/v1/calibrate`：基于历史样本拟合温度参数并评估 ECE
+- `GET /api/v1/calibrations`：查看只追加的校准批次档案（ACTIVE/SUPERSEDED）
+- `POST /api/v1/rank`：提交学员课单执行端到端精排重排（可带 `calibration_anchor` 以历史批次复算）
+- `POST /api/v1/calibrate`：基于历史样本拟合温度、封存批次并热更生效
 - `POST /api/v1/cohorts/seats`：更新或核减班级席位库存
+- `POST /api/v1/cohorts/halt`：热门班停招（冻结席位、不占新排课名额）
+- `POST /api/v1/cohorts/conclude`：结班封存（迟到退班不可倒改）
+- `POST /api/v1/cohorts/withdraw`：迟到退班登记（终态拒绝、停招不重排）
+- `POST /api/v1/receipts/replay`：以原回执校准锚点重放，输出分值漂移与停招失效提示
+
+## 留档与溯源裁定（参数热更 × 热门班停招）
+
+系统对「回溯改评未开课课单」与「仅附失效提示让下游自辨」两条路线的裁定是：**双轨只追加封存 + 回执内嵌自描述溯源锚点，禁止任何历史分值回改**。
+
+- 每条回执携带 `reproducibility_basis`：冻结的 `calibration_anchor`（批次 id、温度、策略指纹、账本版本）、明文 `score_reproduction_rule` 与结构化 `stale_notices`（停招/关窗/可用性阻断码），下游直接消费枚举码即可。
+- 校准批次写入 SQLite `calibration_archive`（只追加，旧批次 SUPERSEDED 不删不改）；`RLock` 保证校准与排课并发不互毁，重启后由 ACTIVE 行精确还原参数与打分。
+- 班级生命周期 `OPEN/FULL → ENROLLMENT_HALTED → CONCLUDED/CANCELLED` 前向迁移：停招班冻结席位且不进新排课，结班终态拒绝迟到退班倒改。
+- 详见 [`docs/SPEC.md` 第 6 节](docs/SPEC.md) 与 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) INV-09 ~ INV-13，回归测试见 `tests/test_archival_traceability_ruling.py`。
 
 ### 4. Docker Compose 部署
 

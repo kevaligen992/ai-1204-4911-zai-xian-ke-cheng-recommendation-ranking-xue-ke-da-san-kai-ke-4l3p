@@ -5,6 +5,39 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+# Sentinel marking the seed temperature derived from policy config (no archive batch yet).
+POLICY_SEED_CALIBRATION_ID = "POLICY-SEED"
+# Sentinel used when a ranking request runs without an explicit archive anchor.
+ACTIVE_CALIBRATION_ANCHOR = "ACTIVE"
+
+
+@dataclass(frozen=True)
+class CalibrationProvenance:
+    """Frozen traceability anchor binding a score/receipt to an exact calibration parameter set."""
+
+    calibration_id: str
+    batch_seq: int
+    temperature: float
+    policy_version: str
+    policy_fingerprint: str
+    source: str  # "archive" | "policy_seed"
+    status: str  # "ACTIVE" | "SUPERSEDED" | "POLICY_SEED"
+    ledger_version: int
+    created_ts: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "calibration_id": self.calibration_id,
+            "batch_seq": self.batch_seq,
+            "temperature": round(self.temperature, 6),
+            "policy_version": self.policy_version,
+            "policy_fingerprint": self.policy_fingerprint,
+            "source": self.source,
+            "status": self.status,
+            "ledger_version": self.ledger_version,
+            "created_ts": self.created_ts,
+        }
+
 
 @dataclass(frozen=True)
 class CalibratorConfig:

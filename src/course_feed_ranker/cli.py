@@ -48,7 +48,9 @@ def bootstrap_service(
         if ledger.health_snapshot()["exposure_count"] == 0:
             service.fatigue_guard.seed_exposures(exposures["exposures"])
         cal_data = _load_json(sdir / "completion_calibration_samples.json")
-        service.calibrate_from_pairs(cal_data["calibration_pairs"])
+        service.calibrate_from_pairs(
+            cal_data["calibration_pairs"], now_ts=int(catalog["reference_now_ts"])
+        )
     return service
 
 

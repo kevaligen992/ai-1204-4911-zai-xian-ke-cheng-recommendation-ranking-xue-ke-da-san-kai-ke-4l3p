@@ -18,6 +18,45 @@ class LedgerConflictError(RuntimeError):
     """Raised when optimistic version checking or seat capacity invariants fail."""
 
 
+class LifecycleTransitionError(RuntimeError):
+    """Raised when a cohort status transition violates the sealed lifecycle state machine."""
+
+
+# Cohort lifecycle ruling:
+#   OPEN -> ENROLLMENT_HALTED -> CONCLUDED
+#   OPEN -> FULL -> (reopen) OPEN | ENROLLMENT_HALTED | CONCLUDED
+#   ENROLLMENT_HALTED is terminal-for-enrollment but seats stay frozen for conservation accounting.
+#   CONCLUDED is fully terminal: late withdrawal/drop events never retroactively mutate it.
+COHORT_STATUS_OPEN = "OPEN"
+COHORT_STATUS_FULL = "FULL"
+COHORT_STATUS_HALTED = "ENROLLMENT_HALTED"
+COHORT_STATUS_CONCLUDED = "CONCLUDED"
+COHORT_STATUS_CANCELLED = "CANCELLED"
+
+ENROLLMENT_BLOCKING_STATUSES = frozenset(
+    {COHORT_STATUS_FULL, COHORT_STATUS_HALTED, COHORT_STATUS_CONCLUDED, COHORT_STATUS_CANCELLED}
+)
+TERMINAL_COHORT_STATUSES = frozenset(
+    {COHORT_STATUS_HALTED, COHORT_STATUS_CONCLUDED, COHORT_STATUS_CANCELLED}
+)
+# Late withdrawal / drop may only touch cohorts that have not been sealed as concluded/cancelled.
+IMMUTABLE_AFTER_CONCLUSION = frozenset({COHORT_STATUS_CONCLUDED, COHORT_STATUS_CANCELLED})
+
+# Allowed forward-only lifecycle transitions. FULL is a reversible inventory signal;
+# ENROLLMENT_HALTED can still be concluded, but never reopened to new slot allocation.
+_ALLOWED_COHORT_TRANSITIONS: dict[str, frozenset[str]] = {
+    COHORT_STATUS_OPEN: frozenset(
+        {COHORT_STATUS_FULL, COHORT_STATUS_HALTED, COHORT_STATUS_CONCLUDED, COHORT_STATUS_CANCELLED}
+    ),
+    COHORT_STATUS_FULL: frozenset(
+        {COHORT_STATUS_OPEN, COHORT_STATUS_HALTED, COHORT_STATUS_CONCLUDED, COHORT_STATUS_CANCELLED}
+    ),
+    COHORT_STATUS_HALTED: frozenset({COHORT_STATUS_CONCLUDED, COHORT_STATUS_CANCELLED}),
+    COHORT_STATUS_CONCLUDED: frozenset(),
+    COHORT_STATUS_CANCELLED: frozenset(),
+}
+
+
 @dataclass(frozen=True)
 class CohortInventoryRecord:
     cohort_id: str
@@ -171,6 +210,38 @@ class CohortLedgerDB:
                     export_path TEXT NOT NULL,
                     created_ts INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS calibration_archive (
+                    calibration_id TEXT PRIMARY KEY,
+                    batch_seq INTEGER NOT NULL UNIQUE,
+                    fitted_temperature REAL NOT NULL,
+                    previous_temperature REAL NOT NULL,
+                    policy_version TEXT NOT NULL,
+                    policy_fingerprint TEXT NOT NULL,
+                    config_json TEXT NOT NULL,
+                    fit_report_json TEXT NOT NULL,
+                    sample_count INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    superseded_by TEXT,
+                    ledger_version INTEGER NOT NULL,
+                    created_ts INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS cohort_status_audit (
+                    audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cohort_id TEXT NOT NULL,
+                    from_status TEXT NOT NULL,
+                    to_status TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    requested_by TEXT NOT NULL,
+                    cohort_version_before INTEGER NOT NULL,
+                    cohort_version_after INTEGER NOT NULL,
+                    ledger_version INTEGER NOT NULL,
+                    created_ts INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_cohort_status_audit_cohort
+                    ON cohort_status_audit (cohort_id, created_ts);
                 """
             )
             conn.execute(
@@ -224,9 +295,16 @@ class CohortLedgerDB:
         status = str(item.get("cohort_status") or ("FULL" if remaining == 0 else "OPEN"))
         with self._connect() as conn:
             existing = conn.execute(
-                "SELECT version FROM cohort_inventory WHERE cohort_id = ?",
+                "SELECT version, cohort_status, remaining_seats FROM cohort_inventory WHERE cohort_id = ?",
                 (str(item["cohort_id"]),),
             ).fetchone()
+            if existing and str(existing["cohort_status"]).upper() in TERMINAL_COHORT_STATUSES:
+                sealed_status = str(existing["cohort_status"]).upper()
+                if sealed_status != status.upper() or int(existing["remaining_seats"]) != remaining:
+                    raise LifecycleTransitionError(
+                        f"Cohort {item['cohort_id']} is sealed as {existing['cohort_status']}: "
+                        "catalog upsert cannot change status or frozen seat balance"
+                    )
             next_item_ver = (int(existing["version"]) + 1) if existing else 1
             conn.execute(
                 """
@@ -313,6 +391,13 @@ class CohortLedgerDB:
                 raise LedgerConflictError(
                     f"Cohort {cohort_id} version mismatch: expected {expected_version}, got {current_ver}"
                 )
+            current_status = str(row["cohort_status"])
+            # Sealed lifecycle states freeze seat inventory: halted/concluded cohorts never
+            # re-enter seat arithmetic, and late withdrawals cannot resurrect them.
+            if current_status in TERMINAL_COHORT_STATUSES:
+                raise LifecycleTransitionError(
+                    f"Cohort {cohort_id} is sealed as {current_status}: seat ledger is frozen"
+                )
             capacity = int(row["seat_capacity"])
             new_remaining = int(row["remaining_seats"]) + int(delta_seats)
             if new_remaining < 0 or new_remaining > capacity:
@@ -335,6 +420,176 @@ class CohortLedgerDB:
             ).fetchone()
             assert updated is not None
             return self._row_to_cohort(updated), ledger_ver
+
+    def transition_cohort_status(
+        self,
+        cohort_id: str,
+        to_status: str,
+        reason: str,
+        requested_by: str,
+        now_ts: int,
+        expected_version: int | None = None,
+    ) -> tuple[CohortInventoryRecord, int]:
+        """Apply the sealed cohort lifecycle state machine and append an immutable audit row."""
+        target = str(to_status).upper()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM cohort_inventory WHERE cohort_id = ?",
+                (cohort_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown cohort_id: {cohort_id}")
+            current_status = str(row["cohort_status"]).upper()
+            current_ver = int(row["version"])
+            if expected_version is not None and current_ver != expected_version:
+                raise LedgerConflictError(
+                    f"Cohort {cohort_id} version mismatch: expected {expected_version}, got {current_ver}"
+                )
+            if target == current_status:
+                return self._row_to_cohort(row), int(self.get_ledger_version())
+            if current_status in IMMUTABLE_AFTER_CONCLUSION:
+                # Late withdrawal / drop events must never retroactively change a concluded cohort.
+                raise LifecycleTransitionError(
+                    f"Cohort {cohort_id} is {current_status}: terminal state cannot transition to {target}"
+                )
+            allowed = _ALLOWED_COHORT_TRANSITIONS.get(current_status, frozenset())
+            if target not in allowed:
+                raise LifecycleTransitionError(
+                    f"Illegal cohort lifecycle transition for {cohort_id}: {current_status} -> {target}"
+                )
+            version_before = current_ver
+            conn.execute(
+                """
+                UPDATE cohort_inventory
+                   SET cohort_status = ?, version = ?, updated_ts = ?
+                 WHERE cohort_id = ?
+                """,
+                (target, current_ver + 1, int(now_ts), cohort_id),
+            )
+            ledger_ver = self._bump_version(conn)
+            conn.execute(
+                """
+                INSERT INTO cohort_status_audit (
+                    cohort_id, from_status, to_status, reason, requested_by,
+                    cohort_version_before, cohort_version_after, ledger_version, created_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cohort_id,
+                    current_status,
+                    target,
+                    str(reason),
+                    str(requested_by),
+                    version_before,
+                    current_ver + 1,
+                    ledger_ver,
+                    int(now_ts),
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM cohort_inventory WHERE cohort_id = ?",
+                (cohort_id,),
+            ).fetchone()
+            assert updated is not None
+            return self._row_to_cohort(updated), ledger_ver
+
+    def list_cohort_status_audit(self, cohort_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if cohort_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM cohort_status_audit ORDER BY audit_id ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM cohort_status_audit WHERE cohort_id = ? ORDER BY audit_id ASC",
+                    (cohort_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def save_calibration_archive(
+        self,
+        calibration_id: str,
+        fitted_temperature: float,
+        previous_temperature: float,
+        policy_version: str,
+        policy_fingerprint: str,
+        config_json: str,
+        fit_report_json: str,
+        sample_count: int,
+        created_ts: int,
+    ) -> dict[str, Any]:
+        """Append a new ACTIVE calibration batch and supersede the prior batch atomically.
+
+        Archive rows are append-only: a batch is never mutated or deleted, only marked
+        SUPERSEDED so every historical receipt can reproduce against its frozen parameters.
+        """
+        with self._connect() as conn:
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(batch_seq), 0) AS max_seq FROM calibration_archive"
+            ).fetchone()
+            next_seq = int(seq_row["max_seq"]) + 1
+            prior_rows = conn.execute(
+                "SELECT calibration_id FROM calibration_archive WHERE status = 'ACTIVE'"
+            ).fetchall()
+            for prior in prior_rows:
+                conn.execute(
+                    "UPDATE calibration_archive SET status = 'SUPERSEDED', superseded_by = ? "
+                    "WHERE calibration_id = ?",
+                    (calibration_id, str(prior["calibration_id"])),
+                )
+            ledger_ver = self._bump_version(conn)
+            conn.execute(
+                """
+                INSERT INTO calibration_archive (
+                    calibration_id, batch_seq, fitted_temperature, previous_temperature,
+                    policy_version, policy_fingerprint, config_json, fit_report_json,
+                    sample_count, status, superseded_by, ledger_version, created_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, ?, ?)
+                """,
+                (
+                    calibration_id,
+                    next_seq,
+                    float(fitted_temperature),
+                    float(previous_temperature),
+                    str(policy_version),
+                    str(policy_fingerprint),
+                    config_json,
+                    fit_report_json,
+                    int(sample_count),
+                    ledger_ver,
+                    int(created_ts),
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM calibration_archive WHERE calibration_id = ?",
+                (calibration_id,),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def get_active_calibration(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM calibration_archive WHERE status = 'ACTIVE' "
+                "ORDER BY batch_seq DESC LIMIT 1"
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_calibration_archive(self, calibration_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM calibration_archive WHERE calibration_id = ?",
+                (calibration_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_calibration_archive(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM calibration_archive ORDER BY batch_seq DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def record_window_audits(self, entries: list[dict[str, Any]]) -> int:
         if not entries:
@@ -504,6 +759,11 @@ class CohortLedgerDB:
             cohort_count = conn.execute("SELECT COUNT(*) FROM cohort_inventory").fetchone()[0]
             receipt_count = conn.execute("SELECT COUNT(*) FROM rank_receipts").fetchone()[0]
             exposure_count = conn.execute("SELECT COUNT(*) FROM instructor_exposure_ledger").fetchone()[0]
+            archive_count = conn.execute("SELECT COUNT(*) FROM calibration_archive").fetchone()[0]
+            active_row = conn.execute(
+                "SELECT calibration_id, batch_seq, fitted_temperature FROM calibration_archive "
+                "WHERE status = 'ACTIVE' ORDER BY batch_seq DESC LIMIT 1"
+            ).fetchone()
             ledger_ver = self.get_ledger_version()
             return {
                 "db_path": str(self.db_path),
@@ -512,4 +772,14 @@ class CohortLedgerDB:
                 "cohort_count": int(cohort_count),
                 "exposure_count": int(exposure_count),
                 "receipt_count": int(receipt_count),
+                "calibration_archive_count": int(archive_count),
+                "active_calibration": (
+                    {
+                        "calibration_id": str(active_row["calibration_id"]),
+                        "batch_seq": int(active_row["batch_seq"]),
+                        "fitted_temperature": float(active_row["fitted_temperature"]),
+                    }
+                    if active_row
+                    else None
+                ),
             }

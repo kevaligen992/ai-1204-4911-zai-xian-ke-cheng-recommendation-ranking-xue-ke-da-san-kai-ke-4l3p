@@ -64,11 +64,13 @@ class TestCompletionCalibrator(unittest.TestCase):
             CalibrationSample(logit=-3.4, completed=0),
             CalibrationSample(logit=3.0, completed=1),
         ]
-        report = self.service.fit_temperature(pairs)
+        report, provenance = self.service.fit_temperature(pairs)
         self.assertGreater(report.fitted_temperature, 1.0)
         self.assertLess(report.nll_after, report.nll_before)
         self.assertLessEqual(report.ece_after, report.ece_before)
         self.assertAlmostEqual(self.service.active_temperature, report.fitted_temperature, places=6)
+        self.assertEqual(provenance.temperature, report.fitted_temperature)
+        self.assertEqual(provenance.status, "ACTIVE")
 
     def test_ood_unknown_subject_abstention(self) -> None:
         """Unknown subject taxonomy triggers OOD abstention instead of high confidence."""
@@ -132,14 +134,16 @@ class TestCompletionCalibrator(unittest.TestCase):
         self.assertEqual(solo.ood_distance, padded_batch[0].ood_distance)
 
     def test_drop_padding_and_empty_calibration_samples_handling(self) -> None:
-        report = self.service.fit_temperature([])
+        report, provenance = self.service.fit_temperature([])
         self.assertEqual(report.sample_count, 0)
         self.assertEqual(report.fitted_temperature, self.config.default_temperature)
+        self.assertEqual(provenance.temperature, self.config.default_temperature)
 
         real_item = CompletionScoreInput("COH-REAL", "mathematics", (1.0, 1.2), 0.7, 22.0, 0.8, False)
         pad_item = CompletionScoreInput("PAD-0", "mathematics", (0.0,), 0.5, 20.0, 0.8, True)
-        mapped = self.service.score_batch_map([real_item, pad_item])
+        mapped, anchor = self.service.score_batch_map([real_item, pad_item])
         self.assertEqual(list(mapped.keys()), ["COH-REAL"])
+        self.assertEqual(anchor.temperature, self.service.active_temperature)
 
 
 if __name__ == "__main__":

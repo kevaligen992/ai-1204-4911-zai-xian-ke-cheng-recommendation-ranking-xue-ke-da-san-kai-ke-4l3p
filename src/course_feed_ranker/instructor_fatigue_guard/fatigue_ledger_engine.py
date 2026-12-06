@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Iterable
 
-from course_feed_ranker.core.cohort_ledger_db import CohortInventoryRecord
+from course_feed_ranker.core.cohort_ledger_db import (
+    COHORT_STATUS_HALTED,
+    CohortInventoryRecord,
+    ENROLLMENT_BLOCKING_STATUSES,
+)
 from course_feed_ranker.instructor_fatigue_guard.contracts import (
     CohortAvailabilityAssessment,
     FatigueGuardConfig,
@@ -86,9 +90,12 @@ def evaluate_cohort_seat_and_fatigue(
     config: FatigueGuardConfig,
 ) -> CohortAvailabilityAssessment:
     """Gate a cohort by remaining seat balance, status flags, and instructor fatigue."""
+    status_upper = cohort.cohort_status.upper()
+    # ENROLLMENT_HALTED cohorts keep frozen seats but never consume new scheduling slots.
+    is_halted = status_upper == COHORT_STATUS_HALTED
     is_full = (
         cohort.remaining_seats <= config.min_seat_buffer
-        or cohort.cohort_status.upper() in {"FULL", "CLOSED", "CANCELLED"}
+        or status_upper in ENROLLMENT_BLOCKING_STATUSES
     )
     fatigue = fatigue_map.get(
         cohort.instructor_id,
@@ -96,7 +103,11 @@ def evaluate_cohort_seat_and_fatigue(
     )
 
     block_reasons: list[str] = []
-    if is_full:
+    if is_halted:
+        block_reasons.append(
+            f"cohort_enrollment_halted:{cohort.cohort_status}:seats_frozen={cohort.remaining_seats}"
+        )
+    elif is_full:
         block_reasons.append(f"cohort_unavailable:{cohort.cohort_status}:seats={cohort.remaining_seats}")
     if fatigue.hard_suppressed:
         block_reasons.append(
